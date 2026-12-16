@@ -176,7 +176,7 @@ export function view(state) {
       <div class="pg-chart">${panel('protein', daily, pts, from, today, { H: 104, dates: true, cls: 'pr',
         sentence: `Protein per day ${label}${weeks}: ${ld.avgProtein} g a day on average; ${ld.reached} of ${ld.tracked} tracked days at 90% of the goal${g ? ` of ${g.protein} g` : ''} or more.` })}</div>
     </section>
-    <section class="pg-sec" aria-labelledby="p-d"><h2 class="pg-h" id="p-d">Days ${counted}</h2>${legend(count)}</section>` : html`
+    ${range === 'week' ? '' : html`<section class="pg-sec" aria-labelledby="p-d"><h2 class="pg-h" id="p-d">Days ${counted}</h2>${legend(count)}</section>`}` : html`
     <section class="pg-sec" aria-labelledby="p-k"><h2 class="pg-h" id="p-k">Calories and protein</h2>
       <p class="pg-note">No tracked days ${label} yet. The charts add today once it's over.</p>
     </section>`}
@@ -190,7 +190,7 @@ export function view(state) {
 export const weightSheet = () => html`
   <dialog class="sheet" id="weight" aria-labelledby="w-t"><div class="sheet-body">
     <div class="sheet-nav"><button class="text-btn" data-action="closeSheet" data-sheet="weight">Cancel</button><h2 id="w-t">Log weight</h2>
-      <button class="btn primary sm" data-action="saveWeight">Save weight</button></div>
+      <button class="btn primary sm" data-action="saveWeight">Save</button></div>
     <label class="wt-l" for="w-in">Weight</label>
     <div class="wt">
       <button class="round" data-action="wStep" data-v="-0.1" aria-label="0.1 kg less">${icon('minus')}</button>
@@ -214,7 +214,7 @@ function fillWeight(state, day) {
   const kg = start?.kg ?? state.settings.profile?.weightKg;
   $('#w-in').value = kg ? fmt.one(kg) : '';
   $('[data-out="wlast"]').textContent = on ? `Your weigh-in on this day, ${fmt.kg(on.kg)}` :
-    start ? `Started from ${fmt.dayShort(start.day)}, ${fmt.kg(start.kg)}` : '';
+    start ? `Last weigh-in ${fmt.dayShort(start.day)}, ${fmt.kg(start.kg)}` : '';
   $('[data-action="deleteWeight"]').hidden = !on;
   $('#w-err').hidden = true;
   confirmJump = null;
@@ -284,7 +284,7 @@ export const actions = {
     // A jump over 3 kg is more often a typo than a change: ask once.
     if (prev && Math.abs(value - prev.kg) > 3 && confirmJump !== `${day}:${value}`) {
       confirmJump = `${day}:${value}`;
-      weightError(`That's ${fmt.kg(Math.abs(value - prev.kg))} from ${fmt.dayShort(prev.day)}. Tap Save weight again if it's right.`);
+      weightError(`That's ${fmt.kg(Math.abs(value - prev.kg))} from ${fmt.dayShort(prev.day)}. Tap Save again if it's right.`);
       return;
     }
     await ctx.save('weights', { day, kg: value, at: ctx.now().toISOString() });

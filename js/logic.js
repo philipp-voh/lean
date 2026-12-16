@@ -217,30 +217,30 @@ export function weekly(points) {
 
 const minutes = hhmm => +hhmm.slice(0, 2) * 60 + +hhmm.slice(3, 5);
 
-// Protein is behind while less of its goal is eaten than of the calorie limit.
-export const proteinBehind = (totals, goal) => !!(goal && totals) && totals.protein / goal.protein < totals.kcal / goal.kcal;
-
-// Named meals of the last 30 days, eaten within 2 hours of this time of day. Protein-rich first while protein is behind.
-export function logAgain({ meals, now, today, totalsToday, goalToday }) {
+// Named meals of the last 30 days. The chips: those eaten within 2 hours of this time of day, most often first (the
+// habit, so each sits in the same place), top 3. `all`: every one, most often first, then the latest.
+export function logAgain({ meals, now, today, all = false }) {
   const from = addDays(today, -30), at = now.getHours() * 60 + now.getMinutes();
   const groups = new Map();
   for (const m of meals) {
     if (!m.name?.trim() || m.day < from || m.day > today) continue;
     const key = m.name.trim().toLowerCase().replace(/\s+/g, ' ');
-    const g = groups.get(key) ?? { key, meal: m, near: 0 };
+    const g = groups.get(key) ?? { key, meal: m, near: 0, count: 0 };
+    g.count++;
     if (m.day + m.time > g.meal.day + g.meal.time) g.meal = m;
     const diff = Math.abs(minutes(m.time) - at);
     if (Math.min(diff, 1440 - diff) <= 120) g.near++;
     groups.set(key, g);
   }
-  const behind = proteinBehind(totalsToday, goalToday);
-  const list = [...groups.values()].filter(g => g.near > 0).map(g => {
+  const list = [...groups.values()].filter(g => all || g.near > 0).map(g => {
     const t = mealTotals(g.meal);
-    return { key: g.key, name: g.meal.name.trim(), kcal: Math.round(t.kcal), protein: Math.round(t.protein), meal: g.meal, near: g.near };
+    return { key: g.key, name: g.meal.name.trim(), kcal: Math.round(t.kcal), protein: Math.round(t.protein), meal: g.meal, near: g.near, count: g.count };
   });
   const density = x => x.protein / Math.max(x.kcal, 1);
-  list.sort(behind ? (a, b) => density(b) - density(a) || b.near - a.near : (a, b) => b.near - a.near || density(b) - density(a));
-  return list.slice(0, 8).map(({ near, ...chip }) => chip);
+  const latest = x => x.meal.day + x.meal.time;
+  if (all) return list.sort((a, b) => b.count - a.count || (latest(a) < latest(b) ? 1 : -1)).map(({ near, ...m }) => m);
+  list.sort((a, b) => b.near - a.near || density(b) - density(a));
+  return list.slice(0, 3).map(({ near, count, ...chip }) => chip);
 }
 
 // Why a day looks incomplete: nothing logged, under half the limit, or nothing from 17:00 on (a forgotten dinner).

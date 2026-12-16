@@ -71,7 +71,7 @@ export function view(state) {
     </section>
   </div>
   ${ask ? html`<div class="dock plain stack">
-    <button class="btn primary block" data-action="forgotten" data-day="${y.day}">${icon('plus')}Add a forgotten meal</button>
+    <button class="btn primary block" data-action="forgotten" data-day="${y.day}"${y.reason === 'early' ? html` data-time="19:00"` : ''}>${icon('plus')}Add a forgotten meal</button>
     ${y.totals.count ? html`<button class="btn secondary block" data-action="mark" data-day="${y.day}" data-v="light">Yes, all logged</button>`
       : html`<button class="btn secondary block" data-action="go" data-to="#/today" data-replace>Start today</button>`}
   </div>` : html`<div class="dock plain"><button class="btn primary grow" data-action="go" data-to="#/today" data-replace>Start today</button></div>`}`;
@@ -88,7 +88,7 @@ export const actions = {
   async forgotten(el, e, ctx) {
     const day = el.dataset.day, rec = ctx.state.days.find(d => d.day === day);
     await ctx.save('days', { day, mark: rec?.mark ?? null, asked: true });
-    const d = await newDraft(ctx, { day, kind: 'text' });
+    const d = await newDraft(ctx, { day, kind: 'text', time: el.dataset.time });   // 19:00 when the evening is missing
     ctx.go(`#/describe/${d.id}`, { replace: true });
   },
 };

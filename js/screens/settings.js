@@ -55,7 +55,6 @@ export function view(state) {
       <button class="set" data-action="info" data-sheet="leaves"><span>What leaves this phone</span>${icon('right', 'chev')}</button>
       <button class="set" data-action="info" data-sheet="health"><span>Before you start</span>${icon('right', 'chev')}</button>
       <div class="set"><span>Version</span><span class="val">${VERSION}</span></div>
-      ${s.dailyBody ? html`<p class="fine any">First daily-limit answer from Google: ${s.dailyBody}</p>` : ''}
     </section>
     <p class="fine gap">Lean gives estimates, not medical advice.</p>
   </div>

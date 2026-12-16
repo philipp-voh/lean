@@ -109,9 +109,9 @@ test('Unreachable: online, but the request failed -> a clear message instead of 
   const e = await fails(estimate(PHOTO, ctx(f)));
   eq([e.kind, e.message, f.calls.length], ['unreachable', "Lean couldn't reach Google. Check your connection and try again.", 1]);
 });
-test('Timeout: a slow body times out -> "Google took too long."', async () => {
+test('Timeout: a slow body times out -> "Google didn\'t answer in time."', async () => {
   const e = await fails(estimate(PHOTO, ctx(fake('slow'))));
-  eq([e.kind, e.message], ['timeout', 'Google took too long.']);
+  eq([e.kind, e.message], ['timeout', 'Google didn\'t answer in time.']);
 });
 test('Wrong key: 400 API_KEY_INVALID or 401, never retried', async () => {
   for (const a of [error(400, { status: 'INVALID_ARGUMENT', message: 'API key not valid', details: [{ reason: 'API_KEY_INVALID' }] }), error(401, {})]) {
@@ -149,7 +149,6 @@ test('Daily: 429 quota_exceeded blocks MAIN until Pacific midnight; LITE answers
   const r = await estimate(PHOTO, ctx(f));
   eq([r.model, r.lighter, r.quota[MAIN], r.quota[LITE]], [LITE, true, '2026-11-24T08:00:00.000Z', undefined]);
   eq(r.note, `Estimated with the lighter model. The main model's free limit resets at ${resetsAt()}.`);
-  eq(r.dailyBody, { code: 'quota_exceeded', message: 'Daily limit reached' });
 });
 test('Daily: a quotaId with PerDay counts too; both used up -> S5', async () => {
   const perDay = error(429, { status: 'RESOURCE_EXHAUSTED', message: 'Quota exceeded',
@@ -262,9 +261,9 @@ test('Google\'s reason: the first sentence, a link and the words leading to it r
   eq(await say(`Permission denied: Consumer 'api_key:${KEY}' has been suspended.`), "Google refused the request: Permission denied: Consumer 'api_key:your key' has been suspended.");
   eq(await say('See https://ai.google.dev/x. Field bad.'), 'Google refused the request.', 'a sentence that was only a link');
 });
-test('The first daily-limit answer is kept even when the other model stops the chain', async () => {
+test('A daily limit, then a key error from the other model -> the key error, with the daily block kept', async () => {
   const e = await fails(estimate(PHOTO, ctx(fake(error(429, { code: 'quota_exceeded', message: 'Daily limit reached' }, false), error(401, {})))));
-  eq([e.kind, e.dailyBody], ['key', { code: 'quota_exceeded', message: 'Daily limit reached' }]);
+  eq([e.kind, Object.keys(e.quota)], ['key', [MAIN]]);
 });
 test('Typed meals: the lighter model first, then the main one, without the "lighter" note', async () => {
   const f = fake(error(404, { status: 'NOT_FOUND' }), done(GOOD));
@@ -352,11 +351,11 @@ test('Backup: the main model still wins when it answers first after the backup s
   eq([r.model, r.lighter, r.note, f.calls.length], [MAIN, false, null, 2]);
   ok(f.calls[1].init.signal.aborted, 'the backup call is stopped');
 });
-test('Backup: both slow -> "Google took too long." within the photo time, both calls stopped', async () => {
+test('Backup: both slow -> "Google didn\'t answer in time." within the photo time, both calls stopped', async () => {
   const f = fake('slow', 'slow');
   const t0 = Date.now();
   const e = await fails(estimate(PHOTO, ctx(f)));
-  eq([e.kind, e.message, f.calls.length], ['timeout', 'Google took too long.', 2]);
+  eq([e.kind, e.message, f.calls.length], ['timeout', 'Google didn\'t answer in time.', 2]);
   ok(Date.now() - t0 < TIMING.photo + 100, `ended after ${Date.now() - t0} ms`);
 });
 test('Backup: the main model busy while the backup runs -> the backup still answers', async () => {
@@ -370,7 +369,7 @@ test('Backup: a key error from either call stops at once', async () => {
   eq(e.kind, 'key');
   ok(f.calls[0].init.signal.aborted, 'the main call is stopped');
 });
-test('Backup: typed meals get none, a slow lighter model ends in "Google took too long."', async () => {
+test('Backup: typed meals get none, a slow lighter model ends in "Google didn\'t answer in time."', async () => {
   const f = fake('slow', done(GOOD));
   const e = await fails(estimate(TEXT, ctx(f)));
   eq([e.kind, f.calls.length], ['timeout', 1]);
@@ -384,6 +383,42 @@ test('Slow: from TIMING.slow on, the note says how long Google took', async () =
     const b = await estimate(PHOTO, ctx(fake('slow', done(GOOD))));
     eq(b.note, 'Estimated with the lighter model, because the main one was slow. Google took 0 seconds.');
   } finally { TIMING.slow = keep; }
+});
+
+/* ---------- Cancel: nothing more goes to Google ---------- */
+
+test('Cancel before the first call: nothing is sent', async () => {
+  const f = fake(done(GOOD)), ctl = new AbortController();
+  ctl.abort();
+  const e = await fails(estimate(PHOTO, { ...ctx(f), signal: ctl.signal }));
+  eq([e.kind, f.calls.length], ['timeout', 0]);
+});
+test('Cancel: the outer signal stops both calls and the backup', async () => {
+  const f = fake('slow', 'slow'), ctl = new AbortController();
+  setTimeout(() => ctl.abort(), 90);   // after the backup started at 60 ms
+  const t0 = Date.now();
+  const e = await fails(estimate(PHOTO, { ...ctx(f), signal: ctl.signal }));
+  ok(Date.now() - t0 < 200, `stopped after ${Date.now() - t0} ms`);
+  eq([e.kind, f.calls.length], ['timeout', 2]);
+  ok(f.calls.every(c => c.init.signal.aborted), 'both calls stopped');
+});
+test('Cancel before the backup time: the backup never starts', async () => {
+  const f = fake('slow', done(GOOD)), ctl = new AbortController();
+  setTimeout(() => ctl.abort(), 20);
+  await fails(estimate(PHOTO, { ...ctx(f), signal: ctl.signal }));
+  await new Promise(r => setTimeout(r, 80));   // past the backup time
+  eq(f.calls.length, 1);
+});
+test('Cancel during the busy wait: no retry and no next model', async () => {
+  const keep = TIMING.busy;
+  TIMING.busy = 80;
+  try {
+    const f = fake(error(503, {}), done(GOOD)), ctl = new AbortController();
+    setTimeout(() => ctl.abort(), 30);   // during the wait before the retry
+    await fails(estimate(PHOTO, { ...ctx(f), signal: ctl.signal }));
+    await new Promise(r => setTimeout(r, 120));
+    eq(f.calls.length, 1);
+  } finally { TIMING.busy = keep; }
 });
 
 /* ---------- Demo mode ---------- */

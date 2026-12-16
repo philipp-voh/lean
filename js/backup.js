@@ -99,6 +99,7 @@ function meal(m, n) {
     photoCount: Number.isInteger(m.photoCount) && m.photoCount >= 0 && m.photoCount <= 4 ? m.photoCount : 0,
     model: isText(m.model, 100) ? m.model : null,
     createdAt: isStamp(m.createdAt) ? m.createdAt : stamp, updatedAt: isStamp(m.updatedAt) ? m.updatedAt : stamp,
+    ...(isDay(m.photosUntil) ? { photosUntil: m.photosUntil } : {}),   // restore keeps it only where the full photos are
   };
 }
 
@@ -177,20 +178,24 @@ export async function restore(data) {
   const checked = check(data);
   if (!checked.ok) throw Object.assign(new Error(checked.error), { kind: 'damaged' });
   const d = checked.data;
-  const [key, quota, photoIds] = await Promise.all([db.get('settings', 'apiKey'), db.get('settings', 'quota'), db.keys('photos')]);
-  const ids = new Set(d.meals.map(m => m.id));
+  const photoIds = await db.keys('photos');
+  const ids = new Set(d.meals.map(m => m.id)), full = new Set(photoIds.filter(id => id.endsWith(':full')).map(id => id.slice(0, -5)));
+  const keep = new Set(d.meals.filter(m => m.photosUntil && full.has(m.id)).map(m => m.id));   // the 7-day photos only where this phone has them
   await db.write(t => {
-    for (const store of ['meals', 'weights', 'days', 'goals', 'settings']) t.clear(store);
-    for (const m of d.meals) t.put('meals', m);
+    // This phone's own settings stay: the key, the free-limit blocks, Pinto on or off, what was shown today.
+    for (const store of ['meals', 'weights', 'days', 'goals']) t.clear(store);
+    for (const m of d.meals) {
+      const { photosUntil, ...rest } = m;
+      t.put('meals', keep.has(m.id) ? m : rest);
+    }
     for (const w of d.weights) t.put('weights', w);
     for (const x of d.days) t.put('days', x);
     for (const g of d.goals) t.put('goals', g);
     if (d.settings.profile) t.put('settings', { name: 'profile', value: d.settings.profile });
     if (d.settings.firstDay) t.put('settings', { name: 'firstDay', value: d.settings.firstDay });
     t.put('settings', { name: 'lastBackupAt', value: d.createdAt });
-    if (key) t.put('settings', key);
-    if (quota) t.put('settings', quota);
-    for (const id of photoIds) if (!ids.has(id)) t.del('photos', id);
+    // A restored meal keeps its small photo, and its full-size ones only together with its photosUntil.
+    for (const id of photoIds) if (id.endsWith(':full') ? !keep.has(id.slice(0, -5)) : !ids.has(id)) t.del('photos', id);
   });
   return { meals: d.meals.length, weights: d.weights.length, text: `Restored ${plural(d.meals.length, 'meal')}.` };
 }

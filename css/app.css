@@ -89,6 +89,7 @@ label:has(> input.sr:focus-visible) { outline: 2px solid var(--accent); outline-
 .chips.scroll { overflow-x: auto; margin: 0 -20px; padding: 0 20px 2px; scrollbar-width: none; }
 .chips.scroll::-webkit-scrollbar { display: none; }
 .chips.wrap { flex-wrap: wrap; }
+.again-all { margin-top: 10px; }
 .chip { flex: none; min-height: 44px; padding: 0 14px; border-radius: 22px; border: 1px solid var(--edge); background: var(--bg); display: inline-flex; align-items: center; gap: 6px; font-size: 0.9375rem; cursor: pointer; color: var(--ink); white-space: nowrap; transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease); }
 .chip .ic { width: 18px; height: 18px; color: var(--accent-ink); }
 .chip .k { color: var(--ink-3); }
@@ -216,7 +217,9 @@ button.row { width: 100%; border-left: 0; border-right: 0; border-bottom: 0; bac
 .items { margin-top: 10px; }
 .item { padding: 9px 0; border-top: 1px solid var(--line); }
 .item-top, .item-bottom { display: flex; align-items: center; gap: 10px; }
-.item-name { flex: 0 1 auto; min-width: 44px; border: 0; background: none; padding: 0; min-height: 44px; text-align: left; cursor: pointer; color: var(--ink); text-decoration: underline dotted var(--line-strong); text-underline-offset: 4px; overflow-wrap: anywhere; }
+button.item-top { width: 100%; min-height: 44px; border: 0; background: none; padding: 0; font: inherit; color: inherit; text-align: left; cursor: pointer; }   /* the whole line opens the item, and is its tap target */
+.item-top:active { opacity: 0.7; }
+.item-name { flex: 0 1 auto; min-width: 44px; border: 0; background: none; padding: 0; text-align: left; cursor: pointer; color: var(--ink); text-decoration: underline dotted var(--line-strong); text-underline-offset: 4px; overflow-wrap: anywhere; }
 .spacer { flex: 1; }
 .item-bottom { justify-content: space-between; margin-top: 2px; }
 .ik { font-weight: 500; white-space: nowrap; }

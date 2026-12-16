@@ -4,7 +4,8 @@ import { NO_REASON } from '../ai.js';
 import { prepare } from '../photos.js';
 import { fmt, html, icon, toast } from '../ui.js';
 
-const HINTS = ['Ate half', 'Cooked in oil or butter', 'Restaurant meal', 'Shared'];
+// How much was eaten is set on Check and save (½, ¾ ...), visibly and only once; these say what a photo can't.
+export const HINTS = ['Cooked in oil or butter', 'Restaurant meal'];
 const MAX = 4;
 const pad = n => String(n).padStart(2, '0');
 
@@ -13,10 +14,10 @@ export const spinner = html`<svg class="spin" viewBox="0 0 24 24" aria-hidden="t
 export const hhmm = date => `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 export const dayRoute = (day, today) => (day === today ? '#/today' : `#/day/${day}`);
 
-export async function newDraft(ctx, { day, kind }) {
+export async function newDraft(ctx, { day, kind, time }) {
   const now = ctx.now();
   const draft = {
-    id: crypto.randomUUID(), day, time: day === ctx.today() ? hhmm(now) : '12:00', kind, status: 'editing',
+    id: crypto.randomUUID(), day, time: time || (day === ctx.today() ? hhmm(now) : '12:00'), kind, status: 'editing',
     photos: [], hints: [], note: '', text: '', result: null, error: null, edits: null, createdAt: localStamp(now),
   };
   await ctx.save('drafts', draft);

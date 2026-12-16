@@ -300,14 +300,17 @@ test('Log again: named meals of 30 days within 2 hours, most frequent first', ()
   eq([r[0].kcal, r[0].protein, r[0].key], [100, 17, 'skyr']);
   ok(r[0].meal.day === '2026-11-22');
 });
-test('Log again: protein per 100 kcal first while protein is behind', () => {
-  const r = L.logAgain({ meals: againMeals(), now: new Date(2026, 10, 23, 13, 5), today: '2026-11-23',
-    totalsToday: { kcal: 860, protein: 51 }, goalToday: { kcal: 2100, protein: 160 } });
-  eq(r.map(x => x.name), ['skyr', 'Protein bar', 'Flat white']);
+test('Log again: the habit order, whatever the protein so far', () => {
+  const r = L.logAgain({ meals: againMeals(), now: new Date(2026, 10, 23, 13, 5), today: '2026-11-23' });
+  eq(r.map(x => x.name), ['skyr', 'Flat white', 'Protein bar']);
 });
-test('Log again: top 8, and the time of day wraps at midnight', () => {
+test('Log again, all recent meals: every named meal of 30 days, most often first, then the latest', () => {
+  const r = L.logAgain({ meals: againMeals(), now: new Date(2026, 10, 23, 13, 5), today: '2026-11-23', all: true });
+  eq(r.map(x => [x.name, x.count]), [['Flat white', 4], ['skyr', 4], ['Protein bar', 2], ['Salmon, rice and greens', 1]]);
+});
+test('Log again: top 3, and the time of day wraps at midnight', () => {
   const meals = Array.from({ length: 10 }, (_, i) => quick('2026-11-22', 100, 5, '23:45', `Snack ${i}`));
-  eq(L.logAgain({ meals, now: new Date(2026, 10, 23, 0, 30), today: '2026-11-23' }).length, 8);
+  eq(L.logAgain({ meals, now: new Date(2026, 10, 23, 0, 30), today: '2026-11-23' }).length, 3);
 });
 test('Morning summary: S1 when yesterday has nothing, under half the limit, or nothing from 17:00', () => {
   const base = { goals: GOALS, weights: [], firstDay: '2026-11-01', today: '2026-11-23', days: [] };

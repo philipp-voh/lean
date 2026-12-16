@@ -19,18 +19,15 @@ export function enter(state, { day }, ctx) {
 export function goalsBlock(totals, goal, past) {
   const k = Math.round(totals.kcal), p = Math.round(totals.protein);
   const pct = (a, b) => (b ? Math.round(a / b * 100) : 0);
-  const cal = !goal ? '' : past
-    ? html`of ${fmt.kcal(goal.kcal)} kcal · <b>${fmt.kcal(Math.abs(goal.kcal - k))}</b>&nbsp;${k <= goal.kcal ? 'under' : 'over'}`
-    : k <= goal.kcal ? html`<b>${fmt.kcal(goal.kcal - k)} kcal</b> left` : html`<b>${fmt.kcal(k - goal.kcal)} kcal</b> over`;
-  const prot = !goal ? '' : past
-    ? html`of ${goal.protein}&nbsp;g · <b>${Math.floor(p * 100 / goal.protein)}%</b>`
+  const cal = !goal ? '' : k <= goal.kcal ? html`<b>${fmt.kcal(goal.kcal - k)} kcal</b> ${past ? 'under' : 'left'}` : html`<b>${fmt.kcal(k - goal.kcal)} kcal</b> over`;
+  const prot = !goal ? '' : past ? html`<b>${Math.floor(p * 100 / goal.protein)}%</b> of goal`
     : p < goal.protein ? html`<b>${goal.protein - p}&nbsp;g</b> to go` : html`<b>Goal</b> reached`;
   return html`
   <div class="goals">
-    <div class="goal"><p class="gl">Calories</p><p class="gn">${fmt.kcal(k)}${goal && !past ? html`<small class="of">/&nbsp;${fmt.kcal(goal.kcal)} kcal</small>` : html`<small>kcal</small>`}</p>
+    <div class="goal"><p class="gl">Calories</p><p class="gn">${fmt.kcal(k)}${goal ? html`<small class="of">/&nbsp;${fmt.kcal(goal.kcal)} kcal</small>` : html`<small>kcal</small>`}</p>
       ${goal ? html`<div class="gbar" role="img" aria-label="${fmt.kcal(k)} of ${fmt.kcal(goal.kcal)} kcal"><span data-pct="${pct(k, goal.kcal)}"></span></div>` : ''}
       <p class="gs">${cal}</p></div>
-    <div class="goal prot"><p class="gl">Protein</p><p class="gn">${p}${goal && !past ? html`<small class="of">/&nbsp;${goal.protein}&nbsp;g</small>` : html`<small>g</small>`}</p>
+    <div class="goal prot"><p class="gl">Protein</p><p class="gn">${p}${goal ? html`<small class="of">/&nbsp;${goal.protein}&nbsp;g</small>` : html`<small>g</small>`}</p>
       ${goal ? html`<div class="gbar" role="img" aria-label="${p} of ${goal.protein} g protein"><span data-pct="${pct(p, goal.protein)}"></span></div>` : ''}
       <p class="gs">${prot}</p></div>
   </div>`;
@@ -80,7 +77,7 @@ function draftRow(d, running, day) {
   return html`<li><button class="row" data-action="openDraft" data-id="${d.id}">
     ${d.photos.length ? html`<img class="thumb" data-draft="${d.id}" data-index="0" alt="">` : html`<span class="thumb blank">${icon('text')}</span>`}
     <span class="row-main"><span class="name">${label}</span><span class="meta">${d.day === day ? '' : `${fmt.dayShort(d.day)}, `}${d.time} · ${what}</span></span>
-    <span class="wait">${icon(d.status === 'ready' ? 'right' : 'clock')}<span class="sr">No numbers yet</span></span></button></li>`;
+    <span class="wait">${icon(running || ['waiting', 'estimating'].includes(d.status) ? 'clock' : d.status === 'failed' ? 'alert' : 'right')}<span class="sr">No numbers yet</span></span></button></li>`;
 }
 
 /* ---------- Streak: a simple badge here; the morning summary shows the week, Progress the details ---------- */
@@ -102,9 +99,9 @@ export function view(state, { day }) {
   // behind a draft that isn't listed (emptied and not estimated) the meal stays listed, so it can still be opened.
   const shown = new Set(drafts.map(d => d.id));
   const list = meals.filter(m => m.day === day && !shown.has(m.id));
-  // One list in time order, drafts of earlier days first.
-  const rows = [...drafts, ...list].sort((a, b) => (a.day + a.time < b.day + b.time ? -1 : 1))
-    .map(x => ('status' in x ? draftRow(x, !!state.running[x.id], day) : mealRow(x)));
+  // Meals still waiting for an estimate or a check first, so none hides below the saved ones; each part in time order.
+  const byTime = (a, b) => (a.day + a.time < b.day + b.time ? -1 : 1);
+  const rows = [...drafts.sort(byTime).map(x => draftRow(x, !!state.running[x.id], day)), ...list.sort(byTime).map(mealRow)];
   const atStart = !first || day <= first;
   const prev = html`<button class="icon-btn" data-action="go" data-to="#/day/${addDays(day, -1)}" data-replace aria-label="Previous day, ${fmt.dayLong(addDays(day, -1))}"${atStart ? html` aria-disabled="true" disabled` : ''}>${icon('left')}</button>`;
   return past ? pastDay(state, { day, today, goal, totals, st, rows, prev }) : html`
@@ -116,8 +113,8 @@ export function view(state, { day }) {
     ${notices(state, today)}
     ${streakBadge(st.current)}
     ${goalsBlock(totals, goal, false)}
-    ${subline(totals)}
-    ${again(state, today, totals, goal)}
+    ${subline(totals, state.weights.find(w => w.day === today))}
+    ${again(state, today)}
     <section class="section" aria-labelledby="t-meals"><h2 id="t-meals">Meals${state.ui.peek === `today ${today}` ? pinto('peek', firstTime(`p ${today}`)) : ''}</h2>
       ${rows.length ? html`<ul class="rows">${rows}</ul>` : html`
       <div class="empty">${pintoOn(settings) ? pinto('rest', firstTime(`e ${today}`)) : html`<span class="badge">${icon('meal')}</span>`}<h2>No meals yet</h2><p>Take a photo below, upload one or describe the meal.</p></div>
@@ -142,19 +139,28 @@ function notices(state, today) {
       <button class="link" data-action="backupNow">${state.ui.backupTap ? 'Save backup' : 'Back up now'}</button></div>` : ''}`;
 }
 
-function subline(totals) {
-  // The weight trend is on Progress and the morning summary; a short label keeps this one line, as in herb-20.
+function subline(totals, weighed) {
+  // The weight trend is on Progress and the morning summary; today's weigh-in shows here once it is in.
   return html`<p class="subline"><span>Carbs&nbsp;${fmt.g(totals.carbs)} · Fat&nbsp;${fmt.g(totals.fat)}</span>
-    <button class="link" data-action="logWeight">Log weight${icon('right', 'ic sm')}</button></p>`;
+    <button class="link" data-action="logWeight">${weighed ? `${fmt.kg(weighed.kg)} today` : 'Log weight'}${icon('right', 'ic sm')}</button></p>`;
 }
 
-// The chips come protein-rich first while protein is behind (logic.js logAgain), without a label saying so.
-function again(state, today, totals, goal) {
-  const chips = logAgain({ meals: state.meals, now: new Date(), today, totalsToday: totals, goalToday: goal });
-  if (!chips.length) return '';
+// Log again: what he usually eats at this time of day (logic.js logAgain), and every meal of 30 days in a sheet.
+function again(state, today) {
+  const chips = logAgain({ meals: state.meals, now: new Date(), today });
+  const recent = logAgain({ meals: state.meals, now: new Date(), today, all: true });
+  if (!recent.length) return '';
   return html`<section class="section" aria-labelledby="t-again"><h2 id="t-again">Log again</h2>
-    <div class="chips scroll">${chips.map(c => html`<button class="chip" data-action="again" data-id="${c.meal.id}">${icon('plus')}${c.name}
-      <span class="k">${fmt.kcal(c.kcal)} kcal · <span class="kp">${c.protein} g<span class="sr"> protein</span></span></span></button>`)}</div></section>`;
+    ${chips.length ? html`<div class="chips wrap">${chips.map(c => html`<button class="chip" data-action="again" data-id="${c.meal.id}">${icon('plus')}${c.name}
+      <span class="k">${fmt.kcal(c.kcal)} kcal · <span class="kp">${c.protein} g<span class="sr"> protein</span></span></span></button>`)}</div>` : ''}
+    <button class="link again-all" data-action="recent">All recent meals${icon('right', 'ic sm')}</button>
+    <dialog class="sheet" id="recent" aria-labelledby="rc-t"><div class="sheet-body">
+      <div class="sheet-head"><h2 id="rc-t">Recent meals</h2><button class="icon-btn" data-action="closeSheet" data-sheet="recent" aria-label="Close">${icon('x')}</button></div>
+      <p class="fine">The last 30 days, most often first. A tap logs it now.</p>
+      <ul class="rows">${recent.map(c => html`<li><button class="row" data-action="again" data-id="${c.meal.id}">
+        <span class="row-main"><span class="name">${c.name}</span><span class="meta">${c.count === 1 ? 'Once' : `${c.count} times`}</span></span>
+        <span class="kcal">${fmt.kcal(c.kcal)} kcal<small>${c.protein} g<span class="sr"> protein</span></small></span></button></li>`)}</ul>
+    </div></dialog></section>`;
 }
 
 function pastDay(state, { day, today, goal, totals, st, rows, prev }) {
@@ -268,8 +274,11 @@ export const actions = {
 
   again(el, e, ctx) {
     const src = ctx.state.meals.find(m => m.id === el.dataset.id);
+    close('recent');
     if (src) return logAgainMeal(ctx, src);
   },
+
+  recent() { sheet('recent'); },
 
   async notTracked(el, e, ctx) {
     const day = el.dataset.day, rec = ctx.state.days.find(d => d.day === day);

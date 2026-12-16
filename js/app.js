@@ -191,18 +191,17 @@ function render(force = false) {
 /* ---------- After each render: bar widths (no style attributes under the security policy) and photos ---------- */
 
 const photoUrls = new Map();   // meal id -> object URL, kept until that meal's small photo is written or deleted (apply)
-let draftUrls = [];
+const draftUrls = new Map();   // draft photo -> object URL, kept while the photo is in a draft
 
 function hydrate(root) {
   for (const el of root.querySelectorAll('[data-pct]')) el.style.width = `${Math.max(0, Math.min(100, +el.dataset.pct))}%`;
-  draftUrls.forEach(u => URL.revokeObjectURL(u));
-  draftUrls = [];
+  const inDrafts = new Set(state.drafts.flatMap(d => d.photos));
+  for (const [p, url] of draftUrls) if (!inDrafts.has(p)) { URL.revokeObjectURL(url); draftUrls.delete(p); }
   for (const img of root.querySelectorAll('img[data-draft]')) {
     const p = state.drafts.find(d => d.id === img.dataset.draft)?.photos[+img.dataset.index];
     if (!p) continue;
-    const url = URL.createObjectURL(new Blob([p.bytes], { type: p.type }));
-    draftUrls.push(url);
-    img.src = url;
+    if (!draftUrls.has(p)) draftUrls.set(p, URL.createObjectURL(new Blob([p.bytes], { type: p.type })));
+    img.src = draftUrls.get(p);
   }
   for (const img of root.querySelectorAll('img[data-photo]')) {
     const id = img.dataset.photo;
@@ -311,10 +310,6 @@ async function keepQuota(out, key) {
     const quota = { ...state.settings.quota, ...out.quota };
     if (JSON.stringify(quota) !== JSON.stringify(state.settings.quota ?? {})) await ctx.save('settings', { name: 'quota', value: quota }).catch(() => {});
   }
-  // Research question: what a real daily-limit answer looks like. The first one is kept and shown in Settings.
-  if (out?.dailyBody && !state.settings.dailyBody) {
-    await ctx.save('settings', { name: 'dailyBody', value: JSON.stringify(out.dailyBody).slice(0, 2000) }).catch(() => {});
-  }
 }
 
 const showing = id => current.params.id === id;
@@ -324,7 +319,7 @@ const showing = id => current.params.id === id;
 async function runEstimate(id, previous = null) {
   const draft = state.drafts.find(d => d.id === id);
   if (!draft || state.running[id]) return;
-  const run = state.running[id] = { slow: false, cancelled: false };
+  const run = state.running[id] = { slow: false, cancelled: false, ctl: new AbortController() };   // Cancel aborts its calls
   const key = state.settings.apiKey;
   if (!previous) {
     const before = { status: draft.status, error: draft.error };
@@ -338,8 +333,8 @@ async function runEstimate(id, previous = null) {
   try {
     const out = await estimate(
       { kind: draft.kind === 'text' ? 'text' : 'photo', photos: draft.photos.map(p => p.bytes), text: draft.text,
-        hints: draft.hints, note: draft.note, previous },
-      { key, quota: state.settings.quota, now: new Date() });
+        hints: (draft.hints ?? []).filter(h => add.HINTS.includes(h)), note: draft.note, previous },   // never a hint the screen no longer shows
+      { key, quota: state.settings.quota, now: new Date(), signal: run.ctl.signal });
     await keepQuota(out, key);
     if (out.result.readable) patch = { status: 'ready', result: out.result, model: out.model, lighterNote: out.note, edits: null };
     else if (previous) problem = out.result.problem;
@@ -358,12 +353,13 @@ async function runEstimate(id, previous = null) {
     if (state.running[id] === run) delete state.running[id];   // Cancel may have made room for a newer call
   }
   // Cancelled or discarded meanwhile: the answer is dropped before it touches the draft.
-  if (run.cancelled || !state.drafts.includes(draft)) return;
+  if (run.cancelled || !state.drafts.includes(draft)) { if (!document.hidden) retryWaiting(); return; }
   if (patch) {
     Object.assign(draft, patch);
     try { await ctx.save('drafts', draft); } catch { return; }
     if (again && !document.hidden) retryWaiting();   // the return to Lean looked for waiting meals while this call still ran
   }
+  if (!document.hidden) retryWaiting();   // the next waiting meal, one at a time
   if (problem && showing(id)) toast(`${problem} Your changes are kept.`);
   if (showing(id) && draft.error?.kind === 'unreadable') {
     go(`#/${draft.kind === 'text' ? 'describe' : 'add'}/${id}`, { replace: true });
@@ -371,12 +367,15 @@ async function runEstimate(id, previous = null) {
 }
 
 // Waiting meals, and meals that hit the free daily limit, go once Lean is online and the limit has reset.
+// One waiting meal at a time, oldest first: several at once would hit Google's per-minute limit and share the
+// upload. Each estimate's end starts the next one.
 function retryWaiting() {
-  if (!navigator.onLine || !state.settings.apiKey) return;
-  for (const d of state.drafts) {
-    const due = ['waiting', 'estimating'].includes(d.status) || (d.status === 'failed' && d.error?.kind === 'daily');
-    if (due && !state.running[d.id] && !usedUp(d.kind, state.settings.quota, new Date())) runEstimate(d.id);
-  }
+  if (!navigator.onLine || !state.settings.apiKey || Object.keys(state.running).length) return;
+  const due = d => ['waiting', 'estimating'].includes(d.status) || (d.status === 'failed' && d.error?.kind === 'daily');
+  const open = d => current.screen === 'add' && current.params.id === d.id;   // being changed: its own Estimate sends it
+  const next = state.drafts.filter(d => due(d) && !open(d) && !usedUp(d.kind, state.settings.quota, new Date()))
+    .sort((a, b) => (a.day + a.time < b.day + b.time ? -1 : 1))[0];
+  if (next) runEstimate(next.id);
 }
 
 /* ---------- Updates ---------- */
@@ -421,6 +420,7 @@ async function start() {
     if (d.status === 'editing' && d.day < ctx.today() && !d.photos.length && !d.text.trim() && !d.note.trim()) ctx.remove('drafts', d.id).catch(() => {});
   }
   // A meal keeps its photos at full size for 7 days (check.js); after that only its small photo stays.
+  if ('dailyBody' in state.settings) ctx.remove('settings', 'dailyBody').catch(() => {});   // 1.3.2's research note, no longer kept
   const expired = state.meals.filter(m => m.photosUntil && m.photosUntil < ctx.today());
   if (expired.length) {
     ctx.write(w => expired.forEach(m => {

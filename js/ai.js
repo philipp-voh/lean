@@ -13,8 +13,8 @@ of the same meal (plate, pack, label, menu), a short text, or both. Never count 
 Return each food or drink as an item with the amount eaten and kcal, protein, carbs and fat (g) for it.
 1. Readable label or pack: its values per 100 g or ml (kcal, not kJ), scaled to the amount eaten, source "label"; else typical values, "estimate".
 2. Amount eaten: from the text, else plate, cutlery and packs; a whole pack only if it is one portion. Units: g food, ml drinks, piece for eggs, slices.
-3. Hints and note override the photos. "Ate half" halves all amounts. "Cooked in oil or butter" adds the fat
-   as an item. "Restaurant meal": bigger portions, more fat. "Shared": only part eaten.
+3. Hints and note override the photos. "Cooked in oil or butter" adds the fat as an item.
+   "Restaurant meal": bigger portions, more fat.
 4. Include visible or mentioned sauces, oil, butter, sugar, drinks. Add nothing else.
 5. Always give a best estimate; confidence "low" when unsure. Never refuse, never give ranges.
 6. No food, or it can't be made out: readable false, one short sentence in problem, no items.
@@ -47,7 +47,7 @@ const SCHEMA = {
 const MESSAGES = {
   network: 'Waiting to estimate',
   unreachable: "Lean couldn't reach Google. Check your connection and try again.",
-  timeout: 'Google took too long.',
+  timeout: "Google didn't answer in time.",
   key: "This key isn't valid.",
   verify: 'Google needs to verify your account once.',
   leaked: 'Google blocked this key. Create a new one.',
@@ -117,7 +117,7 @@ function classify(status, err) {
   }
   if (status === 404 || /model[^"]*not found/i.test(text)) return fail('gone');
   if (status === 429) {
-    if (/quota_exceeded|PerDay/.test(text)) return fail('daily', { body: err });
+    if (/quota_exceeded|PerDay/.test(text)) return fail('daily');
     const s = parseFloat(text.match(/"retryDelay":"([\d.]+)s"/)?.[1]);
     return fail('minute', { wait: Math.min(20, Number.isFinite(s) ? s : 5) * 1000 });
   }
@@ -128,6 +128,7 @@ function classify(status, err) {
 async function send(model, body, ms, ctx, signal) {
   const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms);
   const stop = () => ctl.abort();
+  if (signal?.aborted) { clearTimeout(timer); throw fail('timeout'); }   // stopped before it began: nothing is sent
   signal?.addEventListener('abort', stop, { once: true });
   const fetchFn = ctx.fetch ?? globalThis.fetch.bind(globalThis);
   let res, data;
@@ -224,7 +225,7 @@ function final(e, quota) {
 const FATAL = ['key', 'verify', 'leaked', 'refused', 'blocked', 'network', 'unreachable'];
 
 // request: {kind:'photo'|'text', photos:[bytes], text, hints:[], note, previous:{correction, items}|null}
-// ctx: {key, quota, now, fetch, online}. Returns {result, model, lighter, quota, note}; throws an Error with .kind, .message, .quota.
+// ctx: {key, quota, now, fetch, online, signal}. Returns {result, model, lighter, quota, note}; throws an Error with .kind, .message, .quota.
 export async function estimate(request, ctx) {
   const now = ctx.now ?? new Date();
   const quota = active(ctx.quota, now);
@@ -233,7 +234,7 @@ export async function estimate(request, ctx) {
   const body = await buildBody(request);
   const ms = request.kind === 'text' ? TIMING.text : TIMING.photo;   // the whole estimate's time, every model's call included
   const started = Date.now();
-  let dailyBody = null, backedUp = false;
+  let backedUp = false;
 
   // One model: its call, and once more after a short wait when Google is busy or at its per-minute limit.
   async function attempt(model, signal) {
@@ -246,10 +247,10 @@ export async function estimate(request, ctx) {
       } catch (e) {
         if (e.kind === 'daily') {
           quota[model] = nextPacificMidnight(now).toISOString();
-          dailyBody ??= e.body;   // research question: what a real daily-limit answer looks like
         }
         if (signal.aborted || retried || !['minute', 'busy', 'incomplete'].includes(e.kind)) throw e;
         if (e.kind !== 'incomplete') await sleep(e.kind === 'busy' ? TIMING.busy : e.wait);
+        if (signal.aborted) throw e;   // the other model answered, or Cancel, during the wait
       }
     }
   }
@@ -261,13 +262,14 @@ export async function estimate(request, ctx) {
       : quota[MAIN] ? `Estimated with the lighter model. The main model's free limit resets at ${clock(quota[MAIN])}.`
         : backedUp ? 'Estimated with the lighter model, because the main one was slow.' : 'Estimated with the lighter model.';
     if (Date.now() - started >= TIMING.slow) note = `${note ? `${note} ` : ''}Google took ${secs} seconds.`;
-    return { result, model, lighter, quota, note, dailyBody };
+    return { result, model, lighter, quota, note };
   }
 
   // A photo meal whose main model hasn't answered after TIMING.backup starts the lighter one too: the first answer
   // wins and the other call stops. An error from one model starts the next one at once, as before.
   const queue = order.filter(m => !quota[m]);
-  if (!queue.length) throw Object.assign(final(fail('daily'), quota), { dailyBody });
+  if (!queue.length) throw final(fail('daily'), quota);
+  if (ctx.signal?.aborted) throw final(fail('timeout'), quota);   // Cancel came before the first call: nothing is sent
   const live = new Map(), ended = [];
   let wake = null, last = null;
   const start = model => {
@@ -278,19 +280,24 @@ export async function estimate(request, ctx) {
   };
   start(queue.shift());
   const backup = request.kind !== 'text' && queue.length
-    ? setTimeout(() => { if (live.size === 1 && queue.length) { backedUp = true; start(queue.shift()); } }, TIMING.backup) : null;
+    ? setTimeout(() => { if (live.size === 1 && queue.length && !ctx.signal?.aborted) { backedUp = true; start(queue.shift()); } }, TIMING.backup) : null;
+  // Cancel stops every call of this estimate and its backup, so nothing more goes to Google.
+  const cancel = () => { clearTimeout(backup); for (const c of live.values()) c.abort(); };
+  ctx.signal?.addEventListener('abort', cancel, { once: true });
   try {
     for (;;) {
       if (!ended.length) await new Promise(resolve => { wake = resolve; });
       const { model, result, error: e } = ended.shift();
+      if (ctx.signal?.aborted) throw final(e ?? fail('timeout'), quota);   // Cancel: no next model, the answer is dropped anyway
       if (result) return success(model, result);
-      if (FATAL.includes(e.kind)) throw Object.assign(final(e, quota), { dailyBody });
+      if (FATAL.includes(e.kind)) throw final(e, quota);
       if (!last || e.kind !== 'daily') last = e;   // a used-up model never hides another model's error
       if (live.size) continue;                       // the other model is still on it
       if (queue.length && e.kind !== 'timeout') { start(queue.shift()); continue; }   // the meal's time is used up after a timeout
-      throw Object.assign(final(last, quota), { dailyBody });
+      throw final(last, quota);
     }
   } finally {
+    ctx.signal?.removeEventListener('abort', cancel);
     clearTimeout(backup);
     for (const ctl of live.values()) ctl.abort();
   }
@@ -317,7 +324,7 @@ export async function testKey(key, ctx = {}) {
     if (e.kind === 'minute') return { ok: true, message: `Key works. ${took()}.` };
     if (e.kind === 'network') return { ok: false, message: "You're offline. Connect and test again." };
     if (e.kind === 'unreachable') return { ok: false, message: "Lean couldn't reach Google. Check your connection and test again." };
-    if (e.kind === 'timeout') return { ok: false, message: 'Google took too long. Test again.' };
+    if (e.kind === 'timeout') return { ok: false, message: "Google didn't answer in time. Test again." };
     return { ok: false, message: e.message, link: e.link ?? null };
   }
 }
@@ -377,5 +384,5 @@ function parseText(text) {
 async function demo(request, quota) {
   await sleep(TIMING.demo);
   const raw = request.kind === 'text' && !request.photos?.length ? parseText(request.text) : structuredClone(GRANOLA);
-  return { result: validate(raw), model: 'demo', lighter: false, quota, note: null, dailyBody: null };
+  return { result: validate(raw), model: 'demo', lighter: false, quota, note: null };
 }

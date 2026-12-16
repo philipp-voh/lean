@@ -85,7 +85,10 @@ function estimating(state, d) {
   <div class="screen">
     <h1 class="sr" tabindex="-1">Estimating</h1>
     ${d.photos.length ? photosOf(d) : html`<p class="quote">${d.text}</p>`}
-    <p class="est-line" role="status">${pintoOn(state.settings) ? pinto('think') : spinner}<span>Estimating<small>${slow ? 'Taking longer than usual' : 'Usually 5 to 10 seconds'}</small></span></p>
+    <p class="est-line" role="status">${pintoOn(state.settings) ? pinto('think') : spinner}<span>Estimating${slow ? html`<small>Taking longer than usual</small>` : ''}</span></p>
+    <!-- Lean keeps estimating on any screen: Today lists the meal and shows it ready when Google answers. -->
+    <button class="btn secondary block" data-action="go" data-to="#/today" data-replace>Continue on Today</button>
+    <p class="fine center">The meal shows on Today when it's ready.</p>
     <div aria-hidden="true">
       <div class="sk-tot"><span class="skel sk-k"></span><span class="skel sk-p"></span></div>
       <span class="skel sk-m"></span>
@@ -113,6 +116,10 @@ function problem(state, d) {
     const [first, ...rest] = e.message.split(/(?<=\.)\s+/);
     title = first.replace(/\.$/, '');
     text = [...rest, kept].join(' ');
+    // Google slow or overloaded: what to do, and that Lean can retry by itself.
+    if (['timeout', 'busy'].includes(e.kind)) {
+      text = `${e.kind === 'timeout' ? 'Its AI is slow right now.' : "It's overloaded right now."} Try again, or tap Estimate later and Lean tries again by itself the next time you open it. ${kept}`;
+    }
     primary = ['daily', 'blocked', 'gone'].includes(e.kind) ? 'manual' : ['key', 'leaked'].includes(e.kind) ? 'key' : 'retry';
   }
   const btn = {
@@ -131,7 +138,7 @@ function problem(state, d) {
     <div class="choice">
       ${btn[primary]}
       ${primary !== 'manual' ? html`<button class="btn secondary block" data-action="manual">Type the numbers</button>` : ''}
-      <button class="btn secondary block" data-action="later">Save for later</button>
+      <button class="btn secondary block" data-action="later">Estimate later</button>
     </div>
   </div>`;
 }
@@ -140,11 +147,11 @@ function itemRow(it, i) {
   const t = itemTotals(it);
   const src = it.source === 'label'
     ? `From label · ${it.unit === 'piece' ? `${fmt.kcal(it.per.kcal)} kcal each` : `${fmt.kcal(it.per.kcal * 100)} kcal per 100 ${it.unit}`}`
-    : it.source === 'user' ? 'Set by you' : it.confidence === 'low' ? 'Estimated, unsure' : 'Estimated';
+    : it.source === 'user' ? 'Set by you' : it.confidence === 'low' ? 'Rough guess' : '';
   const amt = `${fmt.amount(it.amount)} ${it.unit === 'piece' ? (it.amount === 1 ? 'piece' : 'pieces') : it.unit}`;
   return html`<li class="item">
-    <div class="item-top"><button class="name item-name" data-action="openItem" data-index="${i}" aria-label="${it.name}, edit">${it.name}</button><span class="spacer"></span>
-      <span class="ik">${fmt.kcal(t.kcal)} kcal</span><span class="ip">${Math.round(t.protein)} g<span class="sr"> protein</span></span></div>
+    <button class="item-top" data-action="openItem" data-index="${i}" aria-label="Edit ${it.name}, ${fmt.kcal(t.kcal)} kcal, ${Math.round(t.protein)} g protein"><span class="name item-name">${it.name}</span><span class="spacer"></span>
+      <span class="ik">${fmt.kcal(t.kcal)} kcal</span><span class="ip">${Math.round(t.protein)} g</span></button>
     <div class="item-bottom"><p class="src${it.source === 'label' ? ' label' : ''}">${src}</p>
       <div class="stepper"><button data-action="step" data-index="${i}" data-v="-1" aria-label="Less ${it.name}, ${amt}">${icon('minus')}</button>
         <span class="amt">${amt}</span>
@@ -177,7 +184,7 @@ function review(state, work, d) {
     ${d ? html`<button class="text-btn" data-action="back">${icon('left')}${d.photos.length ? 'Photos' : 'Text'}</button>`
       : html`<button class="text-btn" data-action="go" data-to="${dayRoute(day, today)}" data-replace>${changed ? 'Cancel' : html`${icon('left')}${day === today ? 'Today' : fmt.weekday(day)}`}</button>`}
     <span class="title">${d ? 'Check and save' : 'Meal'}</span>
-    <button class="btn primary sm" data-action="save">Save</button>
+    ${d || changed ? html`<button class="btn primary sm" data-action="save">Save</button>` : html`<span></span>`}
   </nav>
   <div class="screen">
     <h1 class="dish" tabindex="-1">${work.name || (work.kind === 'quick' ? 'Quick add' : 'Meal')}</h1>
@@ -217,8 +224,8 @@ function itemSheet(work) {
     <label><span class="fl">${label}</span><span class="num-in"><input id="${id}" value="${value}" inputmode="${mode}" autocomplete="off">${unit ? html`<span class="u">${unit}</span>` : ''}</span></label>`;
   return html`
   <dialog class="sheet" id="item" aria-labelledby="it-t"><div class="sheet-body">
-    <div class="sheet-nav"><button class="text-btn" data-action="closeSheet" data-sheet="item">Cancel</button><h2 id="it-t">${itemAt === 'new' ? 'Add item' : 'Item'}</h2>
-      <button class="btn primary sm" data-action="saveItem">Save item</button></div>
+    <div class="sheet-nav"><button class="text-btn" data-action="closeSheet" data-sheet="item">Cancel</button><h2 id="it-t">${itemAt === 'new' ? 'Add item' : 'Edit item'}</h2>
+      <button class="btn primary sm" data-action="saveItem">Save</button></div>
     <p class="err" role="alert" data-out="itemErr" hidden></p>
     <label class="fl" for="it-name">Name</label><input class="input full" id="it-name" value="${it.name}" maxlength="60" autocomplete="off" placeholder="Olive oil">
     <div class="duo gap">${field('it-amount', 'Amount', r(it.amount))}
@@ -428,7 +435,7 @@ export const actions = {
 
   async cancel(el, e, ctx) {
     const d = draftOf(ctx.state), run = ctx.state.running[d.id];
-    if (run) run.cancelled = true;
+    if (run) { run.cancelled = true; run.ctl?.abort(); }   // nothing more goes to Google
     delete ctx.state.running[d.id];
     d.status = d.result ? 'ready' : 'editing';
     await ctx.save('drafts', d);
