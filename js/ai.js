@@ -4,7 +4,9 @@ import { MAX } from './logic.js';
 import { base64 } from './photos.js';
 
 // Milliseconds. Tests shorten them.
-export const TIMING = { photo: 45000, text: 20000, key: 15000, busy: 2000, demo: 1500 };
+// backup: when a photo meal's main model hasn't answered, the lighter one starts too; slow: from then on the note
+// says how long Google took.
+export const TIMING = { photo: 45000, text: 20000, key: 15000, busy: 2000, demo: 1500, backup: 12000, slow: 15000 };
 
 const PROMPT = `You estimate calories and macronutrients of ONE meal for a personal food log, from 1 to 4 photos
 of the same meal (plate, pack, label, menu), a short text, or both. Never count a food twice.
@@ -123,8 +125,10 @@ function classify(status, err) {
   return fail('other', { message: `Something went wrong (code ${status})${reason(err) ? `: ${reason(err)}` : '.'} Try again.`, code: status });
 }
 
-async function send(model, body, ms, ctx) {
+async function send(model, body, ms, ctx, signal) {
   const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), ms);
+  const stop = () => ctl.abort();
+  signal?.addEventListener('abort', stop, { once: true });
   const fetchFn = ctx.fetch ?? globalThis.fetch.bind(globalThis);
   let res, data;
   try {
@@ -137,7 +141,7 @@ async function send(model, body, ms, ctx) {
     // Offline, the meal waits for the connection. Online, Google can't be reached or blocks the call: waiting won't help.
     throw fail(e.name === 'AbortError' ? 'timeout' : (ctx.online ?? globalThis.navigator?.onLine) === false ? 'network' : 'unreachable');
   }
-  finally { clearTimeout(timer); }   // only after the body is read: a slow body also times out
+  finally { clearTimeout(timer); signal?.removeEventListener('abort', stop); }   // only after the body is read: a slow body also times out
   if (!res.ok) throw classify(res.status, (Array.isArray(data) ? data[0] : data)?.error ?? {});
   return data;
 }
@@ -215,9 +219,9 @@ function final(e, quota) {
   return Object.assign(out, { quota });
 }
 
-// Errors that may belong to one model, so the next model tries. The key, a refusal, blocked content and the
-// connection are the same for every model: those stop at once.
-const NEXT = ['gone', 'daily', 'minute', 'busy', 'incomplete', 'failed', 'other'];
+// The key, a refusal, blocked content and the connection are the same for every model: those stop at once.
+// Any other error belongs to one model, so the next model tries.
+const FATAL = ['key', 'verify', 'leaked', 'refused', 'blocked', 'network', 'unreachable'];
 
 // request: {kind:'photo'|'text', photos:[bytes], text, hints:[], note, previous:{correction, items}|null}
 // ctx: {key, quota, now, fetch, online}. Returns {result, model, lighter, quota, note}; throws an Error with .kind, .message, .quota.
@@ -225,38 +229,71 @@ export async function estimate(request, ctx) {
   const now = ctx.now ?? new Date();
   const quota = active(ctx.quota, now);
   if (ctx.key === DEMO_KEY) return demo(request, quota);
-  const chain = CHAINS[request.kind === 'text' ? 'text' : 'photo'];
+  const order = CHAINS[request.kind === 'text' ? 'text' : 'photo'];
   const body = await buildBody(request);
-  const ms = request.kind === 'text' ? TIMING.text : TIMING.photo;
-  let last = null, dailyBody = null;
-  for (const model of chain) {
-    if (quota[model]) continue;
-    let retried = false;
-    for (;;) {
+  const ms = request.kind === 'text' ? TIMING.text : TIMING.photo;   // the whole estimate's time, every model's call included
+  const started = Date.now();
+  let dailyBody = null, backedUp = false;
+
+  // One model: its call, and once more after a short wait when Google is busy or at its per-minute limit.
+  async function attempt(model, signal) {
+    for (let retried = false; ; retried = true) {
       try {
-        const data = await send(model, { ...body, generation_config: { thinking_level: THINKING[model] } }, ms, ctx);
-        const result = validate(answer(data));
-        const lighter = model === LITE && chain[0] !== LITE;   // a photo meal answered by the fallback
-        const note = !lighter ? null : 'Estimated with the lighter model.' +
-          (quota[MAIN] ? ` The main model's free limit resets at ${clock(quota[MAIN])}.` : '');
-        return { result, model, lighter, quota, note, dailyBody };
+        const left = ms - (Date.now() - started);
+        if (left <= 0) throw fail('timeout');
+        const data = await send(model, { ...body, generation_config: { thinking_level: THINKING[model] } }, left, ctx, signal);
+        return validate(answer(data));
       } catch (e) {
-        if (!retried && ['minute', 'busy', 'incomplete'].includes(e.kind)) {
-          retried = true;
-          if (e.kind !== 'incomplete') await sleep(e.kind === 'busy' ? TIMING.busy : e.wait);
-          continue;
-        }
         if (e.kind === 'daily') {
           quota[model] = nextPacificMidnight(now).toISOString();
           dailyBody ??= e.body;   // research question: what a real daily-limit answer looks like
         }
-        if (!NEXT.includes(e.kind)) throw Object.assign(final(e, quota), { dailyBody });
-        if (!last || e.kind !== 'daily') last = e;   // a used-up model never hides another model's error
-        break;   // next model
+        if (signal.aborted || retried || !['minute', 'busy', 'incomplete'].includes(e.kind)) throw e;
+        if (e.kind !== 'incomplete') await sleep(e.kind === 'busy' ? TIMING.busy : e.wait);
       }
     }
   }
-  throw Object.assign(final(last ?? fail('daily'), quota), { dailyBody });
+
+  function success(model, result) {
+    const lighter = model === LITE && order[0] !== LITE;   // a photo meal answered by the fallback
+    const secs = Math.round((Date.now() - started) / 1000);
+    let note = !lighter ? null
+      : quota[MAIN] ? `Estimated with the lighter model. The main model's free limit resets at ${clock(quota[MAIN])}.`
+        : backedUp ? 'Estimated with the lighter model, because the main one was slow.' : 'Estimated with the lighter model.';
+    if (Date.now() - started >= TIMING.slow) note = `${note ? `${note} ` : ''}Google took ${secs} seconds.`;
+    return { result, model, lighter, quota, note, dailyBody };
+  }
+
+  // A photo meal whose main model hasn't answered after TIMING.backup starts the lighter one too: the first answer
+  // wins and the other call stops. An error from one model starts the next one at once, as before.
+  const queue = order.filter(m => !quota[m]);
+  if (!queue.length) throw Object.assign(final(fail('daily'), quota), { dailyBody });
+  const live = new Map(), ended = [];
+  let wake = null, last = null;
+  const start = model => {
+    const ctl = new AbortController();
+    live.set(model, ctl);
+    attempt(model, ctl.signal).then(result => ({ model, result }), error => ({ model, error }))
+      .then(o => { live.delete(model); ended.push(o); wake?.(); });
+  };
+  start(queue.shift());
+  const backup = request.kind !== 'text' && queue.length
+    ? setTimeout(() => { if (live.size === 1 && queue.length) { backedUp = true; start(queue.shift()); } }, TIMING.backup) : null;
+  try {
+    for (;;) {
+      if (!ended.length) await new Promise(resolve => { wake = resolve; });
+      const { model, result, error: e } = ended.shift();
+      if (result) return success(model, result);
+      if (FATAL.includes(e.kind)) throw Object.assign(final(e, quota), { dailyBody });
+      if (!last || e.kind !== 'daily') last = e;   // a used-up model never hides another model's error
+      if (live.size) continue;                       // the other model is still on it
+      if (queue.length && e.kind !== 'timeout') { start(queue.shift()); continue; }   // the meal's time is used up after a timeout
+      throw Object.assign(final(last, quota), { dailyBody });
+    }
+  } finally {
+    clearTimeout(backup);
+    for (const ctl of live.values()) ctl.abort();
+  }
 }
 
 /* ---------- Test key ---------- */
@@ -270,13 +307,14 @@ export async function testKey(key, ctx = {}) {
   key = String(key ?? '').trim();
   if (key === DEMO_KEY) return { ok: true, message: 'Demo mode' };
   if (!wholeKey(key)) return { ok: false, message: "This doesn't look like a whole key. Copy it again from Google AI Studio." };
+  const t0 = Date.now(), took = () => `Google answered in ${((Date.now() - t0) / 1000).toFixed(1)} s`;
   try {
     await send(LITE, { input: [{ type: 'text', text: 'Reply with OK' }], generation_config: { thinking_level: THINKING[LITE] }, store: false },
       TIMING.key, { ...ctx, key });
-    return { ok: true, message: 'Key works' };
+    return { ok: true, message: `Key works. ${took()}.` };
   } catch (e) {
     if (e.kind === 'daily') return { ok: true, message: "Key works; today's free limit is used up" };
-    if (e.kind === 'minute') return { ok: true, message: 'Key works' };
+    if (e.kind === 'minute') return { ok: true, message: `Key works. ${took()}.` };
     if (e.kind === 'network') return { ok: false, message: "You're offline. Connect and test again." };
     if (e.kind === 'unreachable') return { ok: false, message: "Lean couldn't reach Google. Check your connection and test again." };
     if (e.kind === 'timeout') return { ok: false, message: 'Google took too long. Test again.' };

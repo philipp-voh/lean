@@ -8,7 +8,7 @@ const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
 export default tests;
 
-Object.assign(TIMING, { photo: 300, text: 300, key: 300, busy: 5, demo: 5 });
+Object.assign(TIMING, { photo: 300, text: 300, key: 300, busy: 5, demo: 5, backup: 60, slow: 100000 });
 
 const KEY = 'AIzaSyTEST-0123456789abcdefghijklmnop';
 const NOW = new Date('2026-11-23T12:00:00Z');
@@ -23,7 +23,8 @@ const done = (result, text = JSON.stringify(result)) =>
   ({ status: 200, body: { status: 'completed', steps: [{ type: 'thought' }, { type: 'model_output', content: [{ type: 'text', text }] }] } });
 const error = (status, err, array = true) => ({ status, body: array ? [{ error: { code: status, ...err } }] : { error: err } });
 
-// Answers in order; 'network' throws like a dropped connection, 'slow' never finishes its body.
+// Answers in order; 'network' throws like a dropped connection, 'slow' never finishes its body; an answer with
+// `delay` (ms) comes after that wait, or ends like a stopped call if the call is stopped first.
 function fake(...answers) {
   const calls = [];
   const fetch = async (url, init) => {
@@ -33,6 +34,10 @@ function fake(...answers) {
     if (a === 'slow') {
       return { ok: true, status: 200, json: () => new Promise((_, reject) =>
         init.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))) };
+    }
+    if (a.delay) {
+      await new Promise((resolve, reject) => { const t = setTimeout(resolve, a.delay);
+        init.signal.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }); });
     }
     return new Response(typeof a.body === 'string' ? a.body : JSON.stringify(a.body), { status: a.status });
   };
@@ -315,7 +320,8 @@ test('Test key: a key with a hidden or curly character is refused, not reported 
 });
 test('Test key: one tiny real request to LITE', async () => {
   const f = fake({ status: 200, body: { status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'OK' }] }] } });
-  eq(await testKey(` ${KEY} `, { fetch: f.fetch }), { ok: true, message: 'Key works' });
+  const t = await testKey(` ${KEY} `, { fetch: f.fetch });
+  ok(t.ok && /^Key works\. Google answered in \d+\.\d s\.$/.test(t.message), t.message);
   eq([f.calls[0].body.model, f.calls[0].body.input[0].text, f.calls[0].init.headers['x-goog-api-key']], [LITE, 'Reply with OK', KEY]);
 });
 test('Test key: wrong, offline, and a 429 that still proves the key', async () => {
@@ -323,6 +329,61 @@ test('Test key: wrong, offline, and a 429 that still proves the key', async () =
   eq((await testKey(KEY, { fetch: fake('network').fetch, online: false })).message, "You're offline. Connect and test again.");
   eq((await testKey(KEY, { fetch: fake('network').fetch, online: true })).message, "Lean couldn't reach Google. Check your connection and test again.");
   eq(await testKey(KEY, { fetch: fake(error(429, { code: 'quota_exceeded' }, false)).fetch }), { ok: true, message: "Key works; today's free limit is used up" });
+});
+
+/* ---------- Backup: the lighter model when the main one is slow ---------- */
+
+test('Backup: the main model slow -> after TIMING.backup the lighter one answers, the main call is stopped', async () => {
+  const f = fake('slow', done(GOOD));
+  const t0 = Date.now();
+  const r = await estimate(PHOTO, ctx(f));
+  eq([r.model, r.lighter, r.note, f.calls.map(c => c.body.model)], [LITE, true, 'Estimated with the lighter model, because the main one was slow.', [MAIN, LITE]]);
+  ok(f.calls[0].init.signal.aborted, 'the main call is stopped');
+  ok(Date.now() - t0 < TIMING.photo, `answered in ${Date.now() - t0} ms`);
+});
+test('Backup: a main answer before the backup time -> no second call', async () => {
+  const f = fake(done(GOOD));
+  const r = await estimate(PHOTO, ctx(f));
+  eq([r.model, r.lighter, r.note, f.calls.length], [MAIN, false, null, 1]);
+});
+test('Backup: the main model still wins when it answers first after the backup started', async () => {
+  const f = fake({ ...done(GOOD), delay: 100 }, 'slow');
+  const r = await estimate(PHOTO, ctx(f));
+  eq([r.model, r.lighter, r.note, f.calls.length], [MAIN, false, null, 2]);
+  ok(f.calls[1].init.signal.aborted, 'the backup call is stopped');
+});
+test('Backup: both slow -> "Google took too long." within the photo time, both calls stopped', async () => {
+  const f = fake('slow', 'slow');
+  const t0 = Date.now();
+  const e = await fails(estimate(PHOTO, ctx(f)));
+  eq([e.kind, e.message, f.calls.length], ['timeout', 'Google took too long.', 2]);
+  ok(Date.now() - t0 < TIMING.photo + 100, `ended after ${Date.now() - t0} ms`);
+});
+test('Backup: the main model busy while the backup runs -> the backup still answers', async () => {
+  const f = fake({ ...error(503, {}), delay: 80 }, { ...done(GOOD), delay: 60 });
+  const r = await estimate(PHOTO, ctx(f));
+  eq([r.model, r.lighter], [LITE, true]);
+});
+test('Backup: a key error from either call stops at once', async () => {
+  const f = fake('slow', error(401, {}));
+  const e = await fails(estimate(PHOTO, ctx(f)));
+  eq(e.kind, 'key');
+  ok(f.calls[0].init.signal.aborted, 'the main call is stopped');
+});
+test('Backup: typed meals get none, a slow lighter model ends in "Google took too long."', async () => {
+  const f = fake('slow', done(GOOD));
+  const e = await fails(estimate(TEXT, ctx(f)));
+  eq([e.kind, f.calls.length], ['timeout', 1]);
+});
+test('Slow: from TIMING.slow on, the note says how long Google took', async () => {
+  const keep = TIMING.slow;
+  TIMING.slow = 50;
+  try {
+    const r = await estimate(PHOTO, ctx(fake({ ...done(GOOD), delay: 55 })));
+    eq([r.model, r.note], [MAIN, 'Google took 0 seconds.']);
+    const b = await estimate(PHOTO, ctx(fake('slow', done(GOOD))));
+    eq(b.note, 'Estimated with the lighter model, because the main one was slow. Google took 0 seconds.');
+  } finally { TIMING.slow = keep; }
 });
 
 /* ---------- Demo mode ---------- */
